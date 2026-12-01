@@ -196,9 +196,16 @@ public sealed class App : Application
             Model.Air = "service_stopped";
             Model.RadioOn = false;
         });
+        Settings.MtaOn = false;
+        Settings.LocalSendOn = false;
+        Settings.QuickShareOn = false;
+        Settings.HuaweiShareOn = false;
+        Settings.RelayOn = false;
+        Settings.CheckUpdates = false;
         Model.Allow = Settings.Discoverable;
-        Model.MtaOn = Settings.MtaOn;
-        Model.RelayOn = Settings.RelayOn;
+        Model.MtaOn = false;
+        Model.RelayOn = false;
+        Model.LocalSendOn = false;
         Service.Connected += up => { if (up) Dispatcher.BeginInvoke(ReportPanelVisibility); };
         Service.Start();
         Engine.Event += (source, o) => Dispatcher.BeginInvoke(() =>
@@ -211,43 +218,9 @@ public sealed class App : Application
         });
         Engine.Event += (_, o) => EngineLog(o.ToJsonString());
         Engine.Log += EngineLog;
-        Mta.Event += o => Dispatcher.BeginInvoke(() => OnEngine(o));
-        Mta.Event += o =>
-        {
-            var ev = (string?)o["event"];
-            if (ev == "incoming" || (ev == "send" && (string?)o["state"] == "sending")) return;
-            EngineLog(o.ToJsonString());
-        };
-        Mta.Log += EngineLog;
-        LocalSend.Event += o => Dispatcher.BeginInvoke(() => OnEngine(o));
-        LocalSend.Event += o =>
-        {
-            var ev = (string?)o["event"];
-            if (ev == "incoming" || (ev == "send" && (string?)o["state"] == "sending")) return;
-            EngineLog(o.ToJsonString());
-        };
-        LocalSend.Log += EngineLog;
-        QuickShare.Event += o => Dispatcher.BeginInvoke(() => OnEngine(o));
-        QuickShare.Log += EngineLog;
-        Huawei.Event += o => Dispatcher.BeginInvoke(() => OnEngine(o));
-        Huawei.Log += EngineLog;
-        System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged += OnQuickShareNetworkChanged;
-        Model.LocalSendOn = Settings.LocalSendOn;
-        Mta.IncomingHandshake += () => Dispatcher.BeginInvoke(() =>
-        {
-            /* An Android phone starts a transfer: if it may be a relay end, wake the other end's protocol early. */
-            foreach (var protocol in WorkingRelayRules.Where(r => r.From.Protocol == RelayEnd.Mta).Select(r => r.To.Protocol).Distinct())
-                LookOn(protocol);
-        });
-        Mta.Apply(Settings);
-        LocalSend.Apply(Settings);
-        QuickShare.Apply(Settings);
-        Huawei.Apply(Settings);
         if (Settings.Discoverable) StartEngine();
         _wake.AirDropNearby += () => Dispatcher.BeginInvoke(() =>
         {
-            // effectiveMode (0.1.36+): a card that runs on demand although Concurrent is
-            // chosen (RTL8852CE) was never woken by a nearby iPhone (#32).
             var mode = (string?)Service.Last?["effectiveMode"] ?? (string?)Service.Last?["mode"];
             if (mode == "ondemand") Service.Wake(fromBle: true);
         });
@@ -255,10 +228,6 @@ public sealed class App : Application
         var watchdog = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
         watchdog.Tick += (_, _) => EngineWatchdog();
         watchdog.Start();
-        // Updates: a look a minute after start, then every 6 hours.
-        var updates = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
-        updates.Tick += (_, _) => { updates.Interval = TimeSpan.FromHours(6); _ = CheckForUpdate(false); };
-        updates.Start();
         _ = Task.Run(ListenForArgs);
         HandleArgs(_startArgs, fromStart: true);
     }
@@ -525,24 +494,6 @@ public sealed class App : Application
             ("settings-general", () => new SettingsWindow("general"), 0),
             ("settings-network", () => new SettingsWindow("network"), 0),
             ("settings-appleid", () => new SettingsWindow("appleid"), 0),
-            ("settings-mta", () =>
-            {
-                Settings.MtaOn = true;
-                Settings.RelayOn = true;
-                // Sample rules: two sources to one Android phone, and the phone back to the iPhone.
-                var iphone = new RelayEnd(RelayEnd.AirDrop, "Zhe’s iPhone", "Zhe’s iPhone");
-                var ipad = new RelayEnd(RelayEnd.AirDrop, "iPad", "iPad");
-                var phone = new RelayEnd(RelayEnd.Mta, "OnePlus 12", "OnePlus 12");
-                Settings.RelayRules = Relay.Save([new RelayRule(iphone, phone), new RelayRule(ipad, phone), new RelayRule(phone, iphone)]);
-                return new SettingsWindow("mta");
-            }, 0),
-            ("settings-mta-empty", () =>
-            {
-                Settings.MtaOn = true;
-                Settings.RelayOn = true;
-                Settings.RelayRules = [];
-                return new SettingsWindow("mta");
-            }, 0),
             ("settings-hardware", () => new SettingsWindow("hardware"), 0),
             ("settings-updates", () => new SettingsWindow("updates"), 0),
             ("history", () => new HistoryWindow(), 0),
@@ -721,10 +672,6 @@ public sealed class App : Application
         if (_send.WindowState == WindowState.Minimized) _send.WindowState = WindowState.Normal;
         _send.Activate();
         LookForAirDrop(true);
-        Mta.Look(true);
-        LocalSend.Look(true);
-        QuickShare.Look(true);
-        Huawei.Look(true);
     }
 
     ResourceDictionary? _styles;
@@ -902,9 +849,6 @@ public sealed class App : Application
         if (Settings.HuaweiShareOn && (_send is not null || _window is { IsVisible: true })) Huawei.Look(true);
     }
 
-    void OnQuickShareNetworkChanged(object? sender, EventArgs e) =>
-        Dispatcher.BeginInvoke(() => { QuickShare.Apply(Settings); Huawei.Apply(Settings); });
-
     public void SetRelay(bool on)
     {
         Settings.RelayOn = on;
@@ -942,10 +886,6 @@ public sealed class App : Application
         if (opening) _window.Reveal();
         _lookTimer?.Stop();
         LookForAirDrop(true);
-        Mta.Look(true);
-        LocalSend.Look(true);
-        QuickShare.Look(true);
-        Huawei.Look(true);
     }
 
     void TrackPanelVisibility(Window panel)
@@ -965,6 +905,23 @@ public sealed class App : Application
 
     System.Windows.Threading.DispatcherTimer? _lookTimer;
 
+    bool HasActiveTransfer() =>
+        Model.Devices.Any(d => d.Busy) || Model.Requests.Count > 0 || _airDropActive.Count > 0 || _sendInfo.Count > 0;
+
+    /// <summary>
+    /// Releases the hidden main window once idle so WPF frees its visual tree and
+    /// D3D render surfaces; reopening rebuilds it from Model and Settings.
+    /// </summary>
+    void ReleaseHiddenWindow()
+    {
+        if (_window is not { IsVisible: false } w) return;
+        if (w.HasActiveDialog || w.OwnedWindows.Count > 0 || HasActiveTransfer()) return;
+        _window = null;
+        w.Releasing = true;
+        w.Close();
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, blocking: false);
+    }
+
     /// <summary>
     /// The panel or the send window went away: keep looking a while (90 s), and
     /// for as long as a send or a request is under way, so devices, a send's
@@ -978,13 +935,10 @@ public sealed class App : Application
         _lookTimer.Tick += (_, _) =>
         {
             if (_send is not null || _window is { IsVisible: true }) { _lookTimer.Stop(); return; }
-            if (Model.Devices.Any(d => d.Busy) || Model.Requests.Count > 0) return; // check again in 90 s
+            if (HasActiveTransfer()) return; // check again in 90 s
             _lookTimer.Stop();
             LookForAirDrop(false);
-            Mta.Look(false);
-            LocalSend.Look(false);
-            QuickShare.Look(false);
-            Huawei.Look(false);
+            ReleaseHiddenWindow();
         };
         _lookTimer.Start();
     }
@@ -996,7 +950,6 @@ public sealed class App : Application
         _wake.Dispose();
         Mta.Dispose();
         LocalSend.Dispose();
-        System.Net.NetworkInformation.NetworkChange.NetworkAddressChanged -= OnQuickShareNetworkChanged;
         QuickShare.Dispose();
         Huawei.Dispose();
         await UpdateEngine();

@@ -19,31 +19,13 @@ $tools = Initialize-Toolchain
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Force $stage, $downloads | Out-Null
 
-'radio'
+'radio (Intel AX200 only)'
 & "$PSScriptRoot\build-radio.ps1" | Out-Null
 New-Item -ItemType Directory -Force "$stage\radio\firmware" | Out-Null
 Copy-Item "$repo\build\iwxradio\winawdl_radio.exe" "$stage\radio\nekodrop-radio.exe"
-Copy-Item "$repo\build\iwxradio\firmware\*" "$stage\radio\firmware\"
-
-'radio (Realtek RTL8852CE)'
-& "$PSScriptRoot\build-radio-rtl.ps1" | Out-Null
-$rtlRadio = "$repo\build\rtlradio\winawdl_radio.exe"
-if (-not (Test-Path $rtlRadio)) { throw "RTL radio binary missing: $rtlRadio" }
-Copy-Item $rtlRadio "$stage\radio\nekodrop-radio-rtl.exe"
-
-'radio (MediaTek MT7902)'
-& "$PSScriptRoot\build-radio-mt.ps1" | Out-Null
-$mtBuild = "$repo\build\mtradio"
-Copy-Item "$mtBuild\nekodrop-radio-mt.exe" "$stage\radio\"
-Copy-Item "$mtBuild\firmware\WIFI_RAM_CODE_MT7902_1.bin", "$mtBuild\firmware\WIFI_MT7902_patch_mcu_1_1_hdr.bin" "$stage\radio\firmware\"
-Copy-Item "$mtBuild\firmware\WIFI_RAM_CODE_MT7925_1_1.bin", "$mtBuild\firmware\WIFI_MT7925_PATCH_MCU_1_1_hdr.bin" "$stage\radio\firmware\"
-
-'radio (MediaTek MT7922/MT7921)'
-& "$PSScriptRoot\build-radio-mtk.ps1" | Out-Null
-$mtkBuild = "$repo\build\mtkradio"
-Copy-Item "$mtkBuild\nekodrop-radio-mtk.exe" "$stage\radio\"
-Copy-Item "$mtkBuild\firmware\WIFI_MT7922_patch_mcu_1_1_hdr.bin", "$mtkBuild\firmware\WIFI_RAM_CODE_MT7922_1.bin",
-          "$mtkBuild\firmware\WIFI_MT7961_patch_mcu_1_2_hdr.bin", "$mtkBuild\firmware\WIFI_RAM_CODE_MT7961_1.bin" "$stage\radio\firmware\"
+$ax200Fw = "$repo\build\iwxradio\firmware\iwlwifi-cc-a0-68.ucode"
+if (-not (Test-Path $ax200Fw)) { throw "AX200 firmware missing: $ax200Fw" }
+Copy-Item $ax200Fw "$stage\radio\firmware\"
 
 'awdl'
 & "$PSScriptRoot\build-awdl.ps1" -MinGW "$repo\third_party\winlibs\mingw64\bin" | Out-Null
@@ -114,23 +96,16 @@ foreach ($f in 'signtool.exe', 'signtool.exe.manifest', 'mssign32.dll', 'wintrus
   Copy-Item "$sdkBin\$f" "$stage\shell\"
 }
 
-'kernel Wi-Fi driver (installed separately: needs test signing)'
-& "$PSScriptRoot\build-kdriver.ps1" | Out-Host
-New-Item -ItemType Directory -Force "$stage\kdriver" | Out-Null
-Copy-Item "$repo\build\kdriver\package\*" "$stage\kdriver\"
-Copy-Item "$PSScriptRoot\kdriver-install.ps1", "$PSScriptRoot\kdriver-restore.ps1" "$stage\kdriver\"
-
-'service and client'
-# Self-contained single files: the target PC needs no .NET runtime, and the two
-# apps cannot overwrite each other's runtime libraries in the shared folder.
-$single = '--self-contained', 'true', '-p:PublishSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true',
-          '-p:EnableCompressionInSingleFile=true', '-p:DebugType=none'
-dotnet publish "$repo\app\service\NekoDrop.Service.csproj" -c Release -o "$stage" --nologo -v q @single
+'service and client (framework-dependent .NET 8)'
+# Framework-dependent: reuses the machine's installed .NET 8 Desktop Runtime (~2.5 MB on disk,
+# shared MEM_IMAGE pages in RAM instead of decompressing bundled single-file runtimes).
+$pubArgs = '--self-contained', 'false', '-p:PublishSingleFile=false', '-p:DebugType=none'
+dotnet publish "$repo\app\service\NekoDrop.Service.csproj" -c Release -o "$stage" --nologo -v q @pubArgs
 if ($LASTEXITCODE -ne 0) { throw 'service publish failed' }
 # The card catalog's offline checks (app/service/CardCatalog.cs): no card or admin rights needed.
 & "$stage\NekoDropService.exe" --selftest
 if ($LASTEXITCODE -ne 0) { throw 'service self-test failed' }
-dotnet publish "$repo\app\client\NekoDrop.csproj" -c Release -o "$stage" --nologo -v q @single
+dotnet publish "$repo\app\client\NekoDrop.csproj" -c Release -o "$stage" --nologo -v q @pubArgs
 if ($LASTEXITCODE -ne 0) { throw 'client publish failed' }
 Copy-Item "$repo\installer\install.ps1", "$repo\installer\uninstall.ps1", "$repo\installer\setup-tap.ps1",
           "$repo\installer\restore.ps1", "$repo\installer\restore.cmd",
@@ -161,12 +136,15 @@ if (-not $Offline) {
 }
 if (Test-Path $py) {
   Expand-Archive $py "$stage\python" -Force
+  # Drop unused embeddable extensions/files unreachable from the AirDrop engine.
+  foreach ($unused in 'sqlite3.dll', '_sqlite3.pyd', 'python.cat', 'pythonw.exe',
+                      '_zoneinfo.pyd', '_msi.pyd', 'winsound.pyd') {
+    Remove-Item (Join-Path "$stage\python" $unused) -Force -ErrorAction SilentlyContinue
+  }
   # The embeddable distribution's ._pth fixes sys.path: list the engine's folder
   # there, since its modules import each other.
   $pth = Get-ChildItem "$stage\python" -Filter 'python*._pth' | Select-Object -First 1
   Add-Content $pth.FullName '..\airdrop'
-  & "$PSScriptRoot\stage-quickshare.ps1" -Stage $stage -Downloads $downloads -Offline:$Offline
-  & "$PSScriptRoot\stage-huawei.ps1" -Stage $stage -Downloads $downloads -Offline:$Offline
 } else { '  (no Python embeddable: the client falls back to a Python on PATH)' }
 if (Test-Path $tap) {
   $sig = Get-AuthenticodeSignature $tap
@@ -184,13 +162,7 @@ Copy-Item "$repo\third_party\winawdl\LICENSE" "$stage\licenses\winawdl-MIT.txt"
 Copy-Item "$repo\third_party\winawdl\awdl\LICENSE" "$stage\licenses\awdld-GPL-3.0.txt"
 Copy-Item "$repo\third_party\winawdl\airdrop\LICENSE" "$stage\licenses\airdrop-engine-MIT.txt"
 Copy-Item "$repo\LICENSE" "$stage\licenses\nekodrop-GPL-2.0.txt"
-Copy-Item "$mtBuild\firmware\LICENCE.mediatek" "$stage\licenses\mediatek-firmware.txt"
-Copy-Item "$repo\mtkradio\third_party\connac3\LICENSE" "$stage\licenses\mt7925-connac3-BSD-3-Clause-Clear.txt"
-Copy-Item "$repo\mtradio\LICENSE.mt76" "$stage\licenses\mt76-BSD-3-Clause.txt"
 Copy-Item "$repo\third_party\winawdl\deps\wintun\LICENSE.txt" "$stage\licenses\wintun.txt"
-$devourerLicense = @("$repo\third_party\winawdl\upstream\devourer\LICENSE", "$repo\third_party\winawdl\radio\LICENSE") |
-  Where-Object { Test-Path $_ } | Select-Object -First 1
-if ($devourerLicense) { Copy-Item $devourerLicense "$stage\licenses\devourer-GPL-2.0.txt" }
 
 $iscc = @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe", "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe") |
         Where-Object { Test-Path $_ } | Select-Object -First 1

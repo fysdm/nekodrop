@@ -595,7 +595,7 @@ public static extern bool MoveFileEx(string from, string to, int flags);
   # have been started again meanwhile): retry, and say who holds it.
   for ($try = 1; ; $try++) {
     try {
-      Copy-Item "$Source\*" $Target -Recurse -Force -Exclude 'install.ps1', 'tap-windows.exe'
+      Copy-Item "$Source\*" $Target -Recurse -Force -Exclude 'install.ps1', 'tap-windows.exe', 'shell'
       break
     } catch {
       $held = Stop-FromTarget
@@ -606,6 +606,50 @@ public static extern bool MoveFileEx(string from, string to, int flags);
               ' Close nekodrop (tray icon -> Quit) and run the setup again.'
       }
       Start-Sleep -Seconds 2
+    }
+  }
+  # shell\ holds signtool.exe and SDK DLLs (~5.6 MB) only needed during install.
+  $srcMsix = Join-Path $Source 'shell\nekodrop-shell.msix'
+  $dstShell = Join-Path $Target 'shell'
+  $sameRoot = [IO.Path]::GetFullPath($Source).TrimEnd('\') -ieq [IO.Path]::GetFullPath($Target).TrimEnd('\')
+  if (Test-Path -LiteralPath $srcMsix) {
+    New-Item -ItemType Directory -Force $dstShell | Out-Null
+    if (-not $sameRoot) { Copy-Item -LiteralPath $srcMsix -Destination $dstShell -Force }
+  }
+  if (-not $sameRoot) {
+    if (Test-Path -LiteralPath $dstShell) {
+      Get-ChildItem -LiteralPath $dstShell -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -ine 'nekodrop-shell.msix' } |
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    # Clean leftovers when upgrading from the full build to AX200 AirDrop Lite.
+    foreach ($dir in 'quickshare', 'huaweishare', 'pydeps', 'kdriver') {
+      $p = Join-Path $Target $dir
+      if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    $dstRadio = Join-Path $Target 'radio'
+    if (Test-Path -LiteralPath $dstRadio) {
+      foreach ($extraExe in 'nekodrop-radio-rtl.exe', 'nekodrop-radio-mt.exe', 'nekodrop-radio-mtk.exe') {
+        Remove-Item (Join-Path $dstRadio $extraExe) -Force -ErrorAction SilentlyContinue
+      }
+      $dstFw = Join-Path $dstRadio 'firmware'
+      if (Test-Path -LiteralPath $dstFw) {
+        Get-ChildItem -LiteralPath $dstFw -File -ErrorAction SilentlyContinue |
+          Where-Object { $_.Name -ine 'iwlwifi-cc-a0-68.ucode' } |
+          Remove-Item -Force -ErrorAction SilentlyContinue
+      }
+    }
+    $dstPy = Join-Path $Target 'python'
+    if (Test-Path -LiteralPath $dstPy) {
+      foreach ($unused in 'sqlite3.dll', '_sqlite3.pyd', 'python.cat', 'pythonw.exe',
+                          '_zoneinfo.pyd', '_msi.pyd', 'winsound.pyd') {
+        Remove-Item (Join-Path $dstPy $unused) -Force -ErrorAction SilentlyContinue
+      }
+    }
+    foreach ($cache in 'C:\Windows\System32\config\systemprofile\AppData\Local\Temp\.net\NekoDropService',
+                       'C:\Windows\Temp\.net\NekoDropService',
+                       (Join-Path $env:TEMP '.net\nekodrop')) {
+      if (Test-Path -LiteralPath $cache) { Remove-Item -LiteralPath $cache -Recurse -Force -ErrorAction SilentlyContinue }
     }
   }
 }
@@ -632,7 +676,8 @@ Step 'sign the register-proxy driver with a certificate made and trusted on this
     $public = Join-Path $driver 'nekodrop-signing.cer'
     Export-Certificate -Cert $cert -FilePath $public | Out-Null
     foreach ($store in $TrustStores) { Import-Certificate -FilePath $public -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null }
-    $signtool = Join-Path $Target 'shell\signtool.exe'
+    # Run signtool from the stage folder so its SDK DLLs do not stay in $Target.
+    $signtool = Join-Path $Source 'shell\signtool.exe'
     foreach ($file in 'winawdl_regproxy.cat', 'winawdl_regproxy.dll') {
       $full = Join-Path $driver $file
       # Windows 11 25H2 (build 26200.9974+) makes Set-AuthenticodeSignature fail in
@@ -702,24 +747,12 @@ Step "nekodrop's own TAP adapter (DHCP) for Wi-Fi beside AirDrop" {
   try { & "$Source\setup-tap.ps1" -TapSetup "$Source\tap-windows.exe" | Out-Host }
   catch { "    TAP adapter not ready ($($_.Exception.Message)); concurrent mode will fall back to on-demand" }
 }
-Step 'firewall: AirDrop (link-local), Android Share, LocalSend, Quick Share and Huawei Share (local subnet)' {
+Step 'firewall: AirDrop (link-local)' {
   Get-NetFirewallRule -Group $FirewallGroup -ErrorAction SilentlyContinue | Remove-NetFirewallRule
   $common = @{ Group = $FirewallGroup; Direction = 'Inbound'; Action = 'Allow'; Profile = 'Any'; RemoteAddress = 'fe80::/64' }
   # Three separated ranges so a 100-port Hyper-V/WinNAT excluded block (#30) cannot cover all of them.
   New-NetFirewallRule @common -DisplayName 'nekodrop AirDrop receiver' -Protocol TCP -LocalPort '8771-8779', '18771-18779', '28771-28779' | Out-Null
   New-NetFirewallRule @common -DisplayName 'nekodrop AirDrop discovery' -Protocol UDP -LocalPort 5353 | Out-Null
-  $lan = @{ Group = $FirewallGroup; Direction = 'Inbound'; Action = 'Allow'; Profile = 'Any'; RemoteAddress = 'LocalSubnet' }
-  New-NetFirewallRule @lan -DisplayName 'nekodrop Android Share' -Protocol TCP -LocalPort '38771-38779' | Out-Null
-  New-NetFirewallRule @lan -DisplayName 'nekodrop Android Share probe' -Protocol UDP -LocalPort '38772-38780' | Out-Null
-  # LocalSend (protocol v2): HTTPS server and multicast discovery on 53317.
-  New-NetFirewallRule @lan -DisplayName 'nekodrop LocalSend' -Protocol TCP -LocalPort 53317 | Out-Null
-  New-NetFirewallRule @lan -DisplayName 'nekodrop LocalSend discovery' -Protocol UDP -LocalPort 53317 | Out-Null
-  # Quick Share stays opt-in in the UI; the worker binds only a local IPv4 interface.
-  New-NetFirewallRule @lan -DisplayName 'nekodrop Quick Share' -Protocol TCP -LocalPort 53318 | Out-Null
-  New-NetFirewallRule @lan -DisplayName 'nekodrop Quick Share discovery' -Protocol UDP -LocalPort 5353 | Out-Null
-  # Huawei Share (experimental, opt-in): CoAP discovery and the worker's receive ports.
-  New-NetFirewallRule @lan -DisplayName 'nekodrop Huawei Share' -Protocol TCP -LocalPort '38790-38819' | Out-Null
-  New-NetFirewallRule @lan -DisplayName 'nekodrop Huawei Share discovery' -Protocol UDP -LocalPort 5684 | Out-Null
 }
 
 'Service'

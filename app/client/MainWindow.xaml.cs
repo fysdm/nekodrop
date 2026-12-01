@@ -44,7 +44,7 @@ public partial class MainWindow : Window
             A.Model.PropertyChanged -= OnModel;
             A.QuickModes.Changed -= RefreshQuickMode;
             Application.Current.Deactivated -= OnAppDeactivated;
-            A.WindowClosed();
+            if (!Releasing) A.WindowClosed();
         };
         FolderChanged();
         OnFiles(null, null);
@@ -89,16 +89,6 @@ public partial class MainWindow : Window
     {
         AllowToggle.IsChecked = A.Model.Allow;
         UpdateAutoAcceptUi();
-        var rules = A.RelayRules;
-        MtaRelayRow.Visibility = rules.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-        MtaRelayToggle.IsChecked = A.Settings.RelayOn;
-        if (rules.Count > 0)
-        {
-            var working = Relay.Working(rules, A.Settings).Count;
-            RelayPairText.Text = rules.Count == 1 && working == 1 ? $"{rules[0].From.Name} → {rules[0].To.Name}"
-                               : working == rules.Count ? L.F("relay.rulesCount", rules.Count)
-                               : L.F("relay.rulesSome", working, rules.Count);
-        }
         StatusPopup.IsOpen = true;
         RefreshQuickMode();
     }
@@ -135,8 +125,6 @@ public partial class MainWindow : Window
         A.SetAutoAccept(AutoAcceptToggle.IsChecked == true ? "everyone" : "off");
         UpdateAutoAcceptUi();
     }
-
-    void MtaRelay_Click(object sender, RoutedEventArgs e) => A.SetRelay(MtaRelayToggle.IsChecked == true);
 
     void QuickMode_Click(object sender, RoutedEventArgs e)
     {
@@ -262,6 +250,8 @@ public partial class MainWindow : Window
     void Close_Click(object sender, RoutedEventArgs e) => Shut();
 
     bool _dialog;
+    internal bool HasActiveDialog => _dialog;
+    internal bool Releasing;
 
     /// <summary>
     /// Another program took the focus: go away, except just after opening.
